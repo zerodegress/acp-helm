@@ -28,14 +28,18 @@ cargo install acp-helm
 
 ## Quick Start
 
-By default, `acp` uses `$XDG_RUNTIME_DIR/acp-helm.sock` (falling back to `/tmp/acp-helm-$UID.sock`), so you can omit `--unix-socket` / `--endpoint` for local usage.
+By default, `acp` uses `$XDG_RUNTIME_DIR/acp-helm.sock` (falling back to `/tmp/acp-helm-$UID.sock`) and automatically loads `$XDG_CONFIG_HOME/acp-helm/config.toml` (falling back to `~/.config/acp-helm/config.toml`) when present.
+
+You can run `acp new` directly without starting `acp serve` first—it safely auto-starts a detached background daemon (with an idle auto-exit timeout of 600s when no sessions remain; disable with `--no-autostart` or `ACP_HELM_NO_AUTOSTART=1`). `acp ls` never auto-starts a daemon.
 
 ```bash
-# Start daemon on the default Unix socket (or pass --bind 127.0.0.1:7788)
-acp serve
-
-# Create a session (--cwd defaults to '.', supports trailing '-- <CMD> [ARGS...]', alias, and webhook overrides)
+# Create a session directly (auto-starts daemon if needed; --cwd defaults to '.')
 acp new --name worker --webhook-url http://127.0.0.1:9000/hook --webhook-token-env MY_HOOK_TOKEN -- dsh acp
+
+# Optional: run daemon explicitly (stays up until SIGINT/SIGTERM unless --idle-timeout is set)
+acp serve
+acp daemon status
+acp daemon stop
 
 # Submit prompt asynchronously (positional text, '-' for stdin, or --file <PATH>; optional --wait [SECS])
 acp prompt worker "Run checks"

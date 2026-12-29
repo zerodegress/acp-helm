@@ -6,6 +6,7 @@ use reqwest::{Client, Response, StatusCode};
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 
+use crate::server::DaemonInfo;
 use crate::session::{
     CreateSessionRequest, PromptAcceptedResponse, PromptRequest, ResolvePermissionRequest,
     SessionSnapshot,
@@ -50,6 +51,24 @@ impl BridgeClient {
     #[cfg(not(unix))]
     pub fn unix(_socket_path: &Path) -> Result<Self> {
         bail!("Unix domain sockets are not supported on this platform")
+    }
+
+    pub async fn health(&self) -> Result<DaemonInfo> {
+        let resp = self
+            .client
+            .get(format!("{}/health", self.base_url))
+            .send()
+            .await?;
+        parse_response(resp, &[StatusCode::OK]).await
+    }
+
+    pub async fn shutdown_daemon(&self) -> Result<Value> {
+        let resp = self
+            .client
+            .post(format!("{}/v1/daemon/shutdown", self.base_url))
+            .send()
+            .await?;
+        parse_response(resp, &[StatusCode::ACCEPTED, StatusCode::OK]).await
     }
 
     pub async fn create_session(&self, req: &CreateSessionRequest) -> Result<SessionSnapshot> {

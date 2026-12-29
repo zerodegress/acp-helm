@@ -94,6 +94,9 @@ pub struct ServerConfig {
     pub default_tool_failure_threshold: u32,
     pub init_timeout_ms: u64,
     pub shutdown_grace_ms: u64,
+    pub idle_timeout_secs: Option<u64>,
+    #[serde(skip)]
+    pub idle_timeout_ms: Option<u64>,
     pub retry: RetryConfig,
     pub callbacks: Vec<CallbackConfig>,
 }
@@ -113,6 +116,8 @@ impl Default for ServerConfig {
             default_tool_failure_threshold: 1,
             init_timeout_ms: 30_000,
             shutdown_grace_ms: 2_000,
+            idle_timeout_secs: None,
+            idle_timeout_ms: None,
             retry: RetryConfig::default(),
             callbacks: vec![CallbackConfig::LogOnly],
         }
@@ -127,6 +132,37 @@ impl ServerConfig {
             .with_context(|| format!("failed to parse TOML config: {}", path.display()))?;
         Ok(cfg)
     }
+
+    pub fn effective_idle_timeout_ms(&self) -> Option<u64> {
+        self.idle_timeout_ms
+            .or_else(|| self.idle_timeout_secs.map(|s| s.saturating_mul(1_000)))
+            .filter(|ms| *ms > 0)
+    }
+}
+
+/// Returns the default TOML config path under `$XDG_CONFIG_HOME` or `~/.config`.
+pub fn default_config_path() -> Option<PathBuf> {
+    if let Some(dir) = std::env::var_os("XDG_CONFIG_HOME")
+        && !dir.is_empty()
+    {
+        return Some(PathBuf::from(dir).join("acp-helm").join("config.toml"));
+    }
+    std::env::var_os("HOME")
+        .filter(|h| !h.is_empty())
+        .map(|home| PathBuf::from(home).join(".config").join("acp-helm").join("config.toml"))
+}
+
+/// Loads an explicit config file, the default XDG config if present, or defaults.
+pub fn load_default_or_file(explicit: Option<&Path>) -> Result<(ServerConfig, bool)> {
+    if let Some(path) = explicit {
+        return Ok((ServerConfig::load_from_file(path)?, true));
+    }
+    if let Some(path) = default_config_path()
+        && path.is_file()
+    {
+        return Ok((ServerConfig::load_from_file(&path)?, true));
+    }
+    Ok((ServerConfig::default(), false))
 }
 
 /// Returns the default Unix domain socket path for local daemon communication.

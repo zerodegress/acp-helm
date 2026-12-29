@@ -28,14 +28,18 @@ cargo install acp-helm
 
 ## 快速开始
 
-默认使用 `$XDG_RUNTIME_DIR/acp-helm.sock`（回退 `/tmp/acp-helm-$UID.sock`），本地使用无需重复传 `--unix-socket` 或 `--endpoint`。
+默认使用 `$XDG_RUNTIME_DIR/acp-helm.sock`（回退 `/tmp/acp-helm-$UID.sock`），并自动读取 `$XDG_CONFIG_HOME/acp-helm/config.toml`（回退 `~/.config/acp-helm/config.toml`）。
+
+直接运行 `acp new` 即可自动在后台拉起守护进程（无感常驻：文件锁防并发竞态、脱离终端管道与进程组、无会话空闲 600s 自动退出；可通过 `--no-autostart` / `ACP_HELM_NO_AUTOSTART=1` 关闭）。`acp ls` 不会为了查空列表白起进程。
 
 ```bash
-# 启动守护进程（默认 Unix Socket；或传 --bind 127.0.0.1:7788）
-acp serve
-
-# 创建会话（--cwd 默认为 .，支持尾随 '-- <CMD> [ARGS...]'、--name 别名与单会话 webhook 覆盖）
+# 直接创建会话（未启动 daemon 时自动拉起；--cwd 默认为 .）
 acp new --name worker --webhook-url http://127.0.0.1:9000/hook --webhook-token-env MY_HOOK_TOKEN -- dsh acp
+
+# 可选：显式管理守护进程
+acp serve
+acp daemon status
+acp daemon stop
 
 # 异步提交 prompt（支持位置文本、'-' 读 stdin、--file <PATH>，以及可选 --wait [SECS]）
 acp prompt worker "执行检查"

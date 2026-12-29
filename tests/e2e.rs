@@ -1515,6 +1515,276 @@ async fn test_cli_approve_shortcut_and_logs_follow() {
     let _ = daemon.wait().await;
 }
 
+async fn test_autostart_new_and_ls_without_spawning() {
+    let tmp = tempfile::tempdir().unwrap();
+    let runtime_dir = tmp.path().join("run");
+    let config_home = tmp.path().join("cfg");
+    let log_dir = tmp.path().join("logs");
+    std::fs::create_dir_all(&runtime_dir).unwrap();
+    std::fs::create_dir_all(config_home.join("acp-helm")).unwrap();
+    std::fs::write(
+        config_home.join("acp-helm").join("config.toml"),
+        format!("log_dir = \"{}\"\n", log_dir.display()),
+    )
+    .unwrap();
+    let bin = env!("CARGO_BIN_EXE_acp");
+
+    let ls_out = tokio::process::Command::new(bin)
+        .env("XDG_RUNTIME_DIR", &runtime_dir)
+        .env("XDG_CONFIG_HOME", &config_home)
+        .env_remove("ACP_HELM_UNIX_SOCKET")
+        .env_remove("ACP_HELM_ENDPOINT")
+        .args(["ls", "--json"])
+        .output()
+        .await
+        .unwrap();
+    assert!(ls_out.status.success());
+    assert_eq!(String::from_utf8_lossy(&ls_out.stdout).trim(), "[]");
+    assert!(
+        !runtime_dir.join("acp-helm.sock").exists(),
+        "ls must not auto-start daemon"
+    );
+
+    let st_before = tokio::process::Command::new(bin)
+        .env("XDG_RUNTIME_DIR", &runtime_dir)
+        .env("XDG_CONFIG_HOME", &config_home)
+        .env_remove("ACP_HELM_UNIX_SOCKET")
+        .env_remove("ACP_HELM_ENDPOINT")
+        .args(["daemon", "status", "--json"])
+        .output()
+        .await
+        .unwrap();
+    assert!(st_before.status.success());
+    let st_before_val: Value = serde_json::from_slice(&st_before.stdout).unwrap();
+    assert_eq!(st_before_val["running"], false);
+
+    let mock_exe = std::env::current_exe().unwrap().display().to_string();
+    let new_out = tokio::time::timeout(
+        Duration::from_secs(10),
+        tokio::process::Command::new(bin)
+            .current_dir(tmp.path())
+            .env("XDG_RUNTIME_DIR", &runtime_dir)
+            .env("XDG_CONFIG_HOME", &config_home)
+            .env("ACP_TEST_MOCK_SERVER", "1")
+            .env_remove("ACP_HELM_UNIX_SOCKET")
+            .env_remove("ACP_HELM_ENDPOINT")
+            .args([
+                "new",
+                "--json",
+                "--name",
+                "auto1",
+                "--",
+                &mock_exe,
+                "--scenario",
+                "streaming",
+            ])
+            .output(),
+    )
+    .await
+    .expect("acp new must not hang on inherited daemon stdout/stderr pipes")
+    .unwrap();
+    assert!(
+        new_out.status.success(),
+        "auto-start new failed: {}",
+        String::from_utf8_lossy(&new_out.stderr)
+    );
+    let created: SessionSnapshot = serde_json::from_slice(&new_out.stdout).unwrap();
+    assert_eq!(created.name.as_deref(), Some("auto1"));
+    assert!(
+        created.transcript_path.starts_with(&log_dir.display().to_string()),
+        "auto-started daemon should load XDG config.toml log_dir: {}",
+        created.transcript_path
+    );
+
+    let st_after = tokio::process::Command::new(bin)
+        .env("XDG_RUNTIME_DIR", &runtime_dir)
+        .env("XDG_CONFIG_HOME", &config_home)
+        .env_remove("ACP_HELM_UNIX_SOCKET")
+        .env_remove("ACP_HELM_ENDPOINT")
+        .args(["daemon", "status", "--json"])
+        .output()
+        .await
+        .unwrap();
+    assert!(st_after.status.success());
+    let st_after_val: Value = serde_json::from_slice(&st_after.stdout).unwrap();
+    assert_eq!(st_after_val["status"], "ok");
+    assert_eq!(st_after_val["session_count"], 1);
+
+    let stop_out = tokio::process::Command::new(bin)
+        .env("XDG_RUNTIME_DIR", &runtime_dir)
+        .env("XDG_CONFIG_HOME", &config_home)
+        .env_remove("ACP_HELM_UNIX_SOCKET")
+        .env_remove("ACP_HELM_ENDPOINT")
+        .args(["daemon", "stop", "--json"])
+        .output()
+        .await
+        .unwrap();
+    assert!(stop_out.status.success());
+    assert!(
+        !runtime_dir.join("acp-helm.sock").exists(),
+        "daemon stop must remove unix socket"
+    );
+}
+
+async fn test_autostart_concurrent_new_single_daemon() {
+    let tmp = tempfile::tempdir().unwrap();
+    let runtime_dir = tmp.path().join("run");
+    let config_home = tmp.path().join("cfg");
+    let log_dir = tmp.path().join("logs");
+    std::fs::create_dir_all(&runtime_dir).unwrap();
+    std::fs::create_dir_all(config_home.join("acp-helm")).unwrap();
+    std::fs::write(
+        config_home.join("acp-helm").join("config.toml"),
+        format!("log_dir = \"{}\"\n", log_dir.display()),
+    )
+    .unwrap();
+    let bin = env!("CARGO_BIN_EXE_acp");
+    let mock_exe = std::env::current_exe().unwrap().display().to_string();
+
+    let mut tasks = Vec::new();
+    for i in 0..3 {
+        let rt = runtime_dir.clone();
+        let cfg = config_home.clone();
+        let cwd = tmp.path().to_path_buf();
+        let mock = mock_exe.clone();
+        tasks.push(tokio::spawn(async move {
+            tokio::process::Command::new(bin)
+                .current_dir(cwd)
+                .env("XDG_RUNTIME_DIR", rt)
+                .env("XDG_CONFIG_HOME", cfg)
+                .env("ACP_TEST_MOCK_SERVER", "1")
+                .env_remove("ACP_HELM_UNIX_SOCKET")
+                .env_remove("ACP_HELM_ENDPOINT")
+                .args([
+                    "new",
+                    "--json",
+                    "--name",
+                    &format!("c{i}"),
+                    "--",
+                    &mock,
+                    "--scenario",
+                    "streaming",
+                ])
+                .output()
+                .await
+                .unwrap()
+        }));
+    }
+
+    for task in tasks {
+        let out = task.await.unwrap();
+        assert!(
+            out.status.success(),
+            "concurrent new failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    let ls_out = tokio::process::Command::new(bin)
+        .env("XDG_RUNTIME_DIR", &runtime_dir)
+        .env("XDG_CONFIG_HOME", &config_home)
+        .env_remove("ACP_HELM_UNIX_SOCKET")
+        .env_remove("ACP_HELM_ENDPOINT")
+        .args(["ls", "--json"])
+        .output()
+        .await
+        .unwrap();
+    assert!(ls_out.status.success());
+    let list: Vec<SessionSnapshot> = serde_json::from_slice(&ls_out.stdout).unwrap();
+    assert_eq!(list.len(), 3, "all 3 concurrent sessions must live on one daemon");
+
+    let stop_out = tokio::process::Command::new(bin)
+        .env("XDG_RUNTIME_DIR", &runtime_dir)
+        .env("XDG_CONFIG_HOME", &config_home)
+        .env_remove("ACP_HELM_UNIX_SOCKET")
+        .env_remove("ACP_HELM_ENDPOINT")
+        .args(["daemon", "stop"])
+        .output()
+        .await
+        .unwrap();
+    assert!(stop_out.status.success());
+}
+
+async fn test_autostart_idle_timeout_auto_exit() {
+    let tmp = tempfile::tempdir().unwrap();
+    let runtime_dir = tmp.path().join("run");
+    let config_home = tmp.path().join("cfg");
+    let log_dir = tmp.path().join("logs");
+    std::fs::create_dir_all(&runtime_dir).unwrap();
+    std::fs::create_dir_all(config_home.join("acp-helm")).unwrap();
+    std::fs::write(
+        config_home.join("acp-helm").join("config.toml"),
+        format!("log_dir = \"{}\"\n", log_dir.display()),
+    )
+    .unwrap();
+    let bin = env!("CARGO_BIN_EXE_acp");
+    let mock_exe = std::env::current_exe().unwrap().display().to_string();
+
+    let new_out = tokio::process::Command::new(bin)
+        .current_dir(tmp.path())
+        .env("XDG_RUNTIME_DIR", &runtime_dir)
+        .env("XDG_CONFIG_HOME", &config_home)
+        .env("ACP_TEST_MOCK_SERVER", "1")
+        .env("ACP_HELM_IDLE_TIMEOUT_MS", "400")
+        .env_remove("ACP_HELM_UNIX_SOCKET")
+        .env_remove("ACP_HELM_ENDPOINT")
+        .args([
+            "new",
+            "--json",
+            "--name",
+            "idle1",
+            "--",
+            &mock_exe,
+            "--scenario",
+            "streaming",
+        ])
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        new_out.status.success(),
+        "idle test new failed: {}",
+        String::from_utf8_lossy(&new_out.stderr)
+    );
+
+    tokio::time::sleep(Duration::from_millis(650)).await;
+    let st_alive = tokio::process::Command::new(bin)
+        .env("XDG_RUNTIME_DIR", &runtime_dir)
+        .env("XDG_CONFIG_HOME", &config_home)
+        .env_remove("ACP_HELM_UNIX_SOCKET")
+        .env_remove("ACP_HELM_ENDPOINT")
+        .args(["daemon", "status", "--json"])
+        .output()
+        .await
+        .unwrap();
+    let st_alive_val: Value = serde_json::from_slice(&st_alive.stdout).unwrap();
+    assert_eq!(
+        st_alive_val["status"], "ok",
+        "daemon must stay alive while session exists"
+    );
+
+    let stop_ses = tokio::process::Command::new(bin)
+        .env("XDG_RUNTIME_DIR", &runtime_dir)
+        .env("XDG_CONFIG_HOME", &config_home)
+        .env_remove("ACP_HELM_UNIX_SOCKET")
+        .env_remove("ACP_HELM_ENDPOINT")
+        .args(["stop", "idle1"])
+        .output()
+        .await
+        .unwrap();
+    assert!(stop_ses.status.success());
+
+    let sock_path = runtime_dir.join("acp-helm.sock");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while sock_path.exists() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "daemon should exit automatically and remove socket after idle timeout"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
 fn run_exec_sink() {
     let args: Vec<String> = std::env::args().collect();
     if args.iter().any(|a| a == "--sleep") {
@@ -1593,6 +1863,15 @@ fn main() {
         }),
         ("test_cli_approve_shortcut_and_logs_follow", || {
             Box::pin(test_cli_approve_shortcut_and_logs_follow())
+        }),
+        ("test_autostart_new_and_ls_without_spawning", || {
+            Box::pin(test_autostart_new_and_ls_without_spawning())
+        }),
+        ("test_autostart_concurrent_new_single_daemon", || {
+            Box::pin(test_autostart_concurrent_new_single_daemon())
+        }),
+        ("test_autostart_idle_timeout_auto_exit", || {
+            Box::pin(test_autostart_idle_timeout_auto_exit())
         }),
     ];
 

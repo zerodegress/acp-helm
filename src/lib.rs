@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 pub mod acp;
+pub mod autostart;
 pub mod cli;
 pub mod client;
 pub mod config;

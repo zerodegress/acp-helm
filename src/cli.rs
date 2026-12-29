@@ -6,8 +6,11 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand, ValueEnum};
 
+use crate::autostart::{ensure_daemon_running, probe_unix_health};
 use crate::client::BridgeClient;
-use crate::config::{CallbackConfig, PermissionPolicy, ServerConfig, default_unix_socket_path};
+use crate::config::{
+    CallbackConfig, PermissionPolicy, default_unix_socket_path, load_default_or_file,
+};
 use crate::events::EventPayload;
 use crate::session::{
     CreateSessionRequest, ResolvePermissionRequest, SessionSnapshot, SessionStatus,
@@ -63,6 +66,22 @@ pub enum Commands {
     Stop(SessionIdArgs),
     #[command(about = "List active sessions")]
     Ls(LsArgs),
+    #[command(about = "Inspect or stop the local background daemon")]
+    Daemon(DaemonArgs),
+}
+
+#[derive(Debug, clap::Args)]
+pub struct DaemonArgs {
+    #[command(subcommand)]
+    pub action: DaemonAction,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum DaemonAction {
+    #[command(about = "Show status of the local daemon")]
+    Status(ClientOpts),
+    #[command(about = "Gracefully stop the local daemon")]
+    Stop(ClientOpts),
 }
 
 #[derive(Debug, clap::Args)]
@@ -94,6 +113,14 @@ pub struct ServeArgs {
     pub exec_args: Vec<String>,
     #[arg(long, help = "Timeout in ms for exec callback command")]
     pub exec_timeout_ms: Option<u64>,
+    #[arg(
+        long,
+        env = "ACP_HELM_IDLE_TIMEOUT_SECS",
+        help = "Exit automatically after SECS idle with zero active sessions"
+    )]
+    pub idle_timeout: Option<u64>,
+    #[arg(long, env = "ACP_HELM_IDLE_TIMEOUT_MS", hide = true)]
+    pub idle_timeout_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -151,6 +178,12 @@ pub struct NewArgs {
         help = "Override webhook bearer token env var name for this session"
     )]
     pub webhook_token_env: Option<String>,
+    #[arg(
+        long,
+        env = "ACP_HELM_NO_AUTOSTART",
+        help = "Do not auto-start the local daemon if it is not running"
+    )]
+    pub no_autostart: bool,
     #[arg(
         trailing_var_arg = true,
         allow_hyphen_values = true,
@@ -254,20 +287,23 @@ pub struct LsArgs {
 pub async fn run(cli: Cli) -> Result<()> {
     match cli.command {
         Commands::Serve(args) => {
-            let mut config = match args.config {
-                Some(ref path) => ServerConfig::load_from_file(path)?,
-                None => ServerConfig::default(),
-            };
+            let (mut config, _loaded) = load_default_or_file(args.config.as_deref())?;
             if let Some(sock) = cli.unix_socket {
                 config.unix_socket = Some(sock);
             } else if let Some(bind) = args.bind {
                 config.unix_socket = None;
                 config.bind = bind;
-            } else if args.config.is_none() {
+            } else if config.unix_socket.is_none() && config.bind == "127.0.0.1:0" {
                 config.unix_socket = Some(default_unix_socket_path());
             }
             if let Some(log_dir) = args.log_dir {
                 config.log_dir = log_dir;
+            }
+            if let Some(secs) = args.idle_timeout {
+                config.idle_timeout_secs = Some(secs);
+            }
+            if let Some(ms) = args.idle_timeout_ms {
+                config.idle_timeout_ms = Some(ms);
             }
             let mut cli_callbacks = Vec::new();
             if let Some(url) = args.webhook_url {
@@ -291,6 +327,13 @@ pub async fn run(cli: Cli) -> Result<()> {
             crate::server::serve(config).await
         }
         Commands::New(args) => {
+            if args.client.endpoint.is_none() && !args.no_autostart {
+                let target_socket = cli
+                    .unix_socket
+                    .clone()
+                    .unwrap_or_else(default_unix_socket_path);
+                ensure_daemon_running(&target_socket).await?;
+            }
             let client = build_client(args.client.endpoint.as_deref(), cli.unix_socket.as_deref())?;
             let (command, cmd_args) = resolve_new_command(args.command, args.args, args.cmd)?;
             let cwd = resolve_cwd(&args.cwd)?;
@@ -424,6 +467,23 @@ pub async fn run(cli: Cli) -> Result<()> {
             Ok(())
         }
         Commands::Ls(args) => {
+            if args.client.endpoint.is_none() {
+                let target_socket = cli
+                    .unix_socket
+                    .clone()
+                    .unwrap_or_else(default_unix_socket_path);
+                if probe_unix_health(&target_socket, Duration::from_millis(200))
+                    .await
+                    .is_none()
+                {
+                    if args.client.json {
+                        println!("[]");
+                    } else {
+                        println!("no active sessions");
+                    }
+                    return Ok(());
+                }
+            }
             let client = build_client(args.client.endpoint.as_deref(), cli.unix_socket.as_deref())?;
             let sessions = client.list_sessions().await?;
             if args.client.json {
@@ -450,6 +510,102 @@ pub async fn run(cli: Cli) -> Result<()> {
             }
             Ok(())
         }
+        Commands::Daemon(args) => match args.action {
+            DaemonAction::Status(opts) => {
+                if let Some(url) = opts.endpoint.as_deref() {
+                    let client = BridgeClient::tcp(url)?;
+                    match client.health().await {
+                        Ok(info) => {
+                            if opts.json {
+                                print_json(&info)?;
+                            } else {
+                                println!(
+                                    "running (pid={}, version={}, sessions={}, uptime_ms={}, log_dir={})",
+                                    info.pid, info.version, info.session_count, info.uptime_ms, info.log_dir
+                                );
+                            }
+                        }
+                        Err(_) => {
+                            if opts.json {
+                                print_json(&serde_json::json!({ "running": false, "endpoint": url }))?;
+                            } else {
+                                println!("daemon is not running ({url})");
+                            }
+                        }
+                    }
+                } else {
+                    let target_socket = cli
+                        .unix_socket
+                        .clone()
+                        .unwrap_or_else(default_unix_socket_path);
+                    match probe_unix_health(&target_socket, Duration::from_millis(250)).await {
+                        Some(info) => {
+                            if opts.json {
+                                print_json(&info)?;
+                            } else {
+                                println!(
+                                    "running (pid={}, version={}, sessions={}, uptime_ms={}, socket={}, log_dir={})",
+                                    info.pid,
+                                    info.version,
+                                    info.session_count,
+                                    info.uptime_ms,
+                                    target_socket.display(),
+                                    info.log_dir
+                                );
+                            }
+                        }
+                        None => {
+                            if opts.json {
+                                print_json(&serde_json::json!({
+                                    "running": false,
+                                    "socket": target_socket.display().to_string(),
+                                }))?;
+                            } else {
+                                println!("daemon is not running ({})", target_socket.display());
+                            }
+                        }
+                    }
+                }
+                Ok(())
+            }
+            DaemonAction::Stop(opts) => {
+                let target_socket = if opts.endpoint.is_none() {
+                    Some(
+                        cli.unix_socket
+                            .clone()
+                            .unwrap_or_else(default_unix_socket_path),
+                    )
+                } else {
+                    None
+                };
+                if let Some(ref sock) = target_socket
+                    && probe_unix_health(sock, Duration::from_millis(250))
+                        .await
+                        .is_none()
+                {
+                    if opts.json {
+                        print_json(&serde_json::json!({ "status": "not_running" }))?;
+                    } else {
+                        println!("daemon is not running");
+                    }
+                    return Ok(());
+                }
+                let client = build_client(opts.endpoint.as_deref(), target_socket.as_deref())?;
+                let resp = client.shutdown_daemon().await?;
+                if let Some(ref sock) = target_socket {
+                    let deadline = Instant::now() + Duration::from_secs(3);
+                    while sock.exists() && Instant::now() < deadline {
+                        tokio::time::sleep(Duration::from_millis(25)).await;
+                    }
+                }
+                if opts.json {
+                    print_json(&resp)?;
+                } else {
+                    println!("daemon stopped");
+                }
+                Ok(())
+            }
+        },
     }
 }
 

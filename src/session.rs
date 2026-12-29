@@ -523,6 +523,10 @@ impl SessionManager {
         Ok(snapshot)
     }
 
+    pub async fn session_count(&self) -> usize {
+        self.sessions.read().await.len()
+    }
+
     pub async fn list_sessions(&self) -> Vec<SessionSnapshot> {
         let handles: Vec<Arc<SessionHandle>> = self.sessions.read().await.values().cloned().collect();
         let mut out = Vec::with_capacity(handles.len());
