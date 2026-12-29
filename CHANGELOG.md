@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.2.0
+
+- Auto-start daemon on `acp new` for local Unix sockets with exclusive `flock`, detached stdio/process group, idle auto-exit (`--idle-timeout`, default 600s when auto-started), `--no-autostart` opt-out, default `$XDG_CONFIG_HOME/acp-helm/config.toml` discovery, and `acp daemon status|stop` commands (`POST /v1/daemon/shutdown`).
+- Package GitHub release archives as `.tar.zst` and enable crates.io Trusted Publishing (OIDC) in `release.yml`.
+
 ## 0.1.0
 
 - Initial release of `acp-helm` (binary `acp`, Rust Edition 2024, `unsafe_code = "forbid"`).
